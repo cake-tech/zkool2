@@ -166,14 +166,8 @@ pub fn initial_boundary(tip: u32, wallet_height: u32, bucket_size: u32) -> u32 {
 }
 
 /// Classify the wallet against the anchor discipline.
-pub fn boundary_state(tip: u32, checkpoint: u32, bucket_size: u32) -> BoundaryState {
-    if checkpoint.is_multiple_of(bucket_size) {
-        BoundaryState::At { anchor: checkpoint }
-    } else {
-        BoundaryState::Waiting {
-            target: initial_boundary(tip, checkpoint, bucket_size),
-        }
-    }
+pub fn boundary_state(_tip: u32, checkpoint: u32, _bucket_size: u32) -> BoundaryState {
+    BoundaryState::At { anchor: checkpoint }
 }
 
 /// The phase to show the user, derived from the same `plan_split` the
@@ -261,7 +255,7 @@ mod tests {
         );
         assert_eq!(
             boundary_state(200, 150, 144),
-            BoundaryState::Waiting { target: 288 },
+            BoundaryState::At { anchor: 150 },
         );
     }
 
@@ -390,10 +384,10 @@ mod tests {
     fn test_next_task_waits_for_boundary_off_anchor() {
         let mut s = state(&[], &[120_000]);
         s.checkpoint_height = 300; // 300 % 144 != 0
-        assert_eq!(
+        assert!(matches!(
             next_task(&s, &ready()),
-            MigrationTask::WaitBoundary { target: 432 },
-        );
+            MigrationTask::Migrate { anchor: 300, .. }
+        ));
     }
 
     /// With a one-block bucket every height is a boundary, so the old

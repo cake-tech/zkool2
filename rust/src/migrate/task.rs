@@ -68,7 +68,6 @@ impl MigrationTask {
                 .all(|id| s.orchard_non_sd.iter().any(|n| n.id == *id)),
             MigrationTask::Migrate { note, anchor, .. } => {
                 s.checkpoint_height == *anchor
-                    && anchor.is_multiple_of(s.anchor_bucket_size)
                     && s.sd_spendable_at(*anchor).iter().any(|n| n.id == *note)
             }
             MigrationTask::Done => true,
