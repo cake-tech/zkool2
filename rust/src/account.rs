@@ -9,10 +9,11 @@ use crate::{
     bip38,
     db::{
         init_account_orchard, init_account_sapling, init_account_transparent,
-        store_account_orchard_ivk, store_account_orchard_sk, store_account_orchard_vk,
-        store_account_sapling_ivk, store_account_sapling_sk, store_account_sapling_vk,
-        store_account_seed, store_account_transparent_addr, store_account_transparent_ivk,
-        store_account_transparent_sk, store_account_transparent_vk, update_dindex,
+        select_account_transparent, store_account_orchard_ivk, store_account_orchard_sk,
+        store_account_orchard_vk, store_account_sapling_ivk, store_account_sapling_sk,
+        store_account_sapling_vk, store_account_seed, store_account_transparent_addr,
+        store_account_transparent_ivk, store_account_transparent_sk, store_account_transparent_vk,
+        update_dindex,
     },
     key::{
         is_valid_phrase, is_valid_sapling_key, is_valid_transparent_key, is_valid_ufvk,
@@ -139,6 +140,10 @@ pub async fn new_account(
             let ledger = get_ledger(&mut db_tx, account).await?;
             derive_official_device_keys(network, &ledger, na.aindex, pools).await?
         }
+        KeySource::OfficialUfvk(ufvk) => {
+            store_account_hw(&mut db_tx, account, HwKind::Official as u8, na.aindex).await?;
+            keys_from_official_ufvk(network, &ufvk, pools).await?
+        }
         source => derive_account_keys(network, source, &passphrase, na.aindex, pools).await?,
     };
 
@@ -209,6 +214,10 @@ enum KeySource {
     ZondaxDevice,
     /// Official Ledger account whose viewing key is read from the device.
     OfficialDevice,
+    /// Official Ledger account whose viewing key was exported by a host that
+    /// owns the device connection. The mobile wallet does that, because the
+    /// transport is not available from Rust.
+    OfficialUfvk(String),
 }
 
 impl KeySource {
@@ -232,9 +241,12 @@ fn classify_key(network: &Network, hw: HwKind, key: &str) -> Result<KeySource> {
             if key.is_empty() {
                 return Ok(KeySource::OfficialDevice);
             }
+            if is_valid_ufvk(network, key) {
+                return Ok(KeySource::OfficialUfvk(key.to_string()));
+            }
             if !is_valid_phrase(key) {
                 anyhow::bail!(
-                    "Official Ledger accounts accept a seed phrase or no key to import the viewing key from the device"
+                    "Official Ledger accounts accept a seed phrase, a unified viewing key exported by the device, or no key to import the viewing key from the device"
                 );
             }
         }
@@ -428,18 +440,30 @@ fn external_addrs_from_ivk(
     Ok(addresses)
 }
 
-/// The external transparent addresses a new account registers: index 0 and
-/// the account's default diversifier index (once, when they coincide).
+/// The external transparent addresses a new account registers.
+///
+/// Normally that is index 0 and the default diversifier index. A
+/// transparent-only account registers every slot in between as well:
+/// transparent sync only scans rows in `transparent_address_accounts`, and
+/// the default diversifier can be greater than 0.
 async fn external_transparent_addrs(
     network: &Network,
     tvk: &AccountPubKey,
     tsk: Option<&AccountPrivKey>,
     dindex: u32,
+    contiguous: bool,
 ) -> Result<Vec<TransparentAddr>> {
     let source = TransparentKeySource::software(tvk.clone(), tsk.cloned());
-    let mut addresses = vec![transparent_addr(network, &source, 0).await?];
-    if dindex != 0 {
-        addresses.push(transparent_addr(network, &source, dindex).await?);
+    let mut addresses = Vec::new();
+    if contiguous {
+        for di in 0..=dindex {
+            addresses.push(transparent_addr(network, &source, di).await?);
+        }
+    } else {
+        addresses.push(transparent_addr(network, &source, 0).await?);
+        if dindex != 0 {
+            addresses.push(transparent_addr(network, &source, dindex).await?);
+        }
     }
     Ok(addresses)
 }
@@ -475,8 +499,14 @@ async fn derive_account_keys(
             if pools & POOL_TRANSPARENT != 0 {
                 let tsk = usk.transparent();
                 let tvk = tsk.to_account_pubkey();
-                let addresses =
-                    external_transparent_addrs(network, &tvk, Some(tsk), dindex).await?;
+                let addresses = external_transparent_addrs(
+                    network,
+                    &tvk,
+                    Some(tsk),
+                    dindex,
+                    pools == POOL_TRANSPARENT,
+                )
+                .await?;
                 keys.transparent = Some(TransparentKeys {
                     sk: Some(tsk.clone()),
                     vk: Some(tvk),
@@ -506,7 +536,7 @@ async fn derive_account_keys(
         }
         KeySource::TransparentSk(xsk) => {
             let xvk = xsk.to_account_pubkey();
-            let addresses = external_transparent_addrs(network, &xvk, Some(&xsk), 0).await?;
+            let addresses = external_transparent_addrs(network, &xvk, Some(&xsk), 0, false).await?;
             keys.transparent = Some(TransparentKeys {
                 sk: Some(xsk),
                 vk: Some(xvk),
@@ -515,7 +545,7 @@ async fn derive_account_keys(
             });
         }
         KeySource::TransparentVk(xvk) => {
-            let addresses = external_transparent_addrs(network, &xvk, None, 0).await?;
+            let addresses = external_transparent_addrs(network, &xvk, None, 0, false).await?;
             keys.transparent = Some(TransparentKeys {
                 sk: None,
                 vk: Some(xvk),
@@ -577,7 +607,8 @@ async fn derive_account_keys(
             let dindex: u32 = di.try_into()?;
             keys.dindex = dindex;
             if let Some(tvk) = uvk.p2pkh().filter(|_| pools & POOL_TRANSPARENT != 0) {
-                let addresses = external_transparent_addrs(network, tvk, None, dindex).await?;
+                let addresses =
+                    external_transparent_addrs(network, tvk, None, dindex, false).await?;
                 keys.transparent = Some(TransparentKeys {
                     sk: None,
                     vk: Some(tvk.clone()),
@@ -633,7 +664,10 @@ async fn derive_account_keys(
                 });
             }
         }
-        KeySource::ZondaxSeed(_) | KeySource::ZondaxDevice | KeySource::OfficialDevice => {
+        KeySource::ZondaxSeed(_)
+        | KeySource::ZondaxDevice
+        | KeySource::OfficialDevice
+        | KeySource::OfficialUfvk(_) => {
             anyhow::bail!("Ledger accounts are derived with the device helpers");
         }
     }
@@ -716,7 +750,15 @@ async fn derive_official_device_keys(
     pools: u8,
 ) -> Result<AccountKeys> {
     let ufvk = ledger.get_ufvk(network, aindex).await?;
-    let uvk = UnifiedFullViewingKey::decode(network, &ufvk)
+    keys_from_official_ufvk(network, &ufvk, pools).await
+}
+
+async fn keys_from_official_ufvk(
+    network: &Network,
+    ufvk: &str,
+    pools: u8,
+) -> Result<AccountKeys> {
+    let uvk = UnifiedFullViewingKey::decode(network, ufvk)
         .map_err(|_| anyhow!("Invalid viewing key from the device"))?;
 
     // no sapling key on the device, so there is no derived default
@@ -726,7 +768,8 @@ async fn derive_official_device_keys(
         let tvk = uvk
             .p2pkh()
             .ok_or_else(|| anyhow!("device viewing key has no transparent key"))?;
-        let addresses = external_transparent_addrs(network, tvk, None, keys.dindex).await?;
+        let addresses =
+            external_transparent_addrs(network, tvk, None, keys.dindex, false).await?;
         keys.transparent = Some(TransparentKeys {
             sk: None,
             vk: Some(tvk.clone()),
@@ -1836,6 +1879,28 @@ pub async fn generate_next_dindex(
             .fetch_one(&mut *db_tx)
             .await?;
     let hw = get_account_hw(&mut db_tx, account).await?;
+    // Backfill any skipped transparent receive slots (transparent-only rotation wallets).
+    let tkeys_fill = select_account_transparent(&mut db_tx, account, dindex).await?;
+    if let Some(xvk) = tkeys_fill.xvk.as_ref() {
+        for di in 0..=dindex {
+            let sk = tkeys_fill
+                .xsk
+                .as_ref()
+                .and_then(|tsk| derive_transparent_sk(tsk, 0, di).ok());
+            let (pk, taddr) = derive_transparent_address(xvk, 0, di, false)?;
+            store_account_transparent_addr(
+                &mut db_tx,
+                account,
+                0,
+                di,
+                sk,
+                &pk,
+                &taddr.encode(network),
+                false,
+            )
+            .await?;
+        }
+    }
     // Next Sapling address. Some dindex must be skipped because they do not
     // correspond to a valid sapling address
     let svk = get_sapling_vk(&mut db_tx, account).await?;
@@ -2130,6 +2195,85 @@ pub async fn get_addresses(
         ua: ua.map(|x| x.encode(&network)),
         diversifier_index,
     };
+
+    Ok(addresses)
+}
+
+/// Change receivers for this account, encoded the same way a PCZT plan shows an
+/// output that has no user-facing address. Orchard and Ironwood change is the
+/// internal-scope receiver at diversifier 0. Sapling change is the protocol
+/// change address. Transparent entries are the stored internal-scope addresses.
+pub async fn internal_change_addresses(
+    network: &Network,
+    connection: &mut SqliteConnection,
+    account: u32,
+) -> Result<Vec<String>> {
+    let mut addresses = Vec::new();
+
+    let orchard_keys = crate::db::select_account_orchard(connection, account).await?;
+    if let Some(fvk) = orchard_keys.xvk.as_ref() {
+        let change = fvk.address_at(0u32, orchard::keys::Scope::Internal);
+        if let Some(address) = UnifiedAddress::from_receivers(Some(change), None, None, None, None)
+        {
+            addresses.push(address.encode(network));
+        }
+    }
+
+    let sapling_keys = crate::db::select_account_sapling(network, connection, account).await?;
+    if let Some(fvk) = sapling_keys.xvk.as_ref() {
+        let (_, change) = fvk.change_address();
+        addresses.push(change.encode(network));
+    }
+
+    let transparent = sqlx::query(
+        "SELECT address FROM transparent_address_accounts WHERE account = ? AND scope = 1",
+    )
+    .bind(account)
+    .map(|row: SqliteRow| row.get(0))
+    .fetch_all(&mut *connection)
+    .await?;
+    addresses.extend(transparent);
+
+    Ok(addresses)
+}
+
+pub async fn list_owned_addresses(
+    network: &Network,
+    connection: &mut SqliteConnection,
+    account: u32,
+) -> Result<Vec<String>> {
+    let mut addresses = Vec::new();
+    let hw = get_account_hw(connection, account).await?;
+
+    let transparent = sqlx::query(
+        "SELECT address FROM transparent_address_accounts WHERE account = ?",
+    )
+    .bind(account)
+    .map(|row: SqliteRow| row.get::<String, _>(0))
+    .fetch_all(&mut *connection)
+    .await?;
+    addresses.extend(transparent);
+
+    for scope in [0u8, 1u8] {
+        let addr = get_account_full_address(network, connection, account, scope, hw).await?;
+        if !addr.is_empty() {
+            addresses.push(addr);
+        }
+    }
+
+    let addrs = get_addresses(network, connection, account, ALL_POOLS).await?;
+    if let Some(t) = addrs.taddr {
+        addresses.push(t);
+    }
+    if let Some(s) = addrs.saddr {
+        addresses.push(s);
+    }
+    if let Some(o) = addrs.oaddr {
+        addresses.push(o);
+    }
+    if let Some(u) = addrs.ua {
+        addresses.push(u);
+    }
 
     Ok(addresses)
 }
