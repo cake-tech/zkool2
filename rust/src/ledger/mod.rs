@@ -35,12 +35,18 @@ impl HwKind {
 
 pub mod mock;
 
+// The Official app protocol and the APDU types build everywhere: on mobile
+// the device is reached through `dart_device` (Flutter owns the connection).
+// The USB HID transport inside `transport` is desktop-only (`ledger` feature).
+pub mod official;
+pub mod official_sign;
+pub mod transport;
+
+#[cfg(feature = "flutter")]
+pub mod dart_device;
+
 cfg_if::cfg_if! {
     if #[cfg(feature="ledger")] {
-        pub mod transport;
-        pub mod official;
-        pub mod official_sign;
-
         #[cfg(test)]
         mod tests;
     }

@@ -317,6 +317,12 @@ pub async fn generate_next_dindex(account: u32, c: &Coin) -> Result<u32> {
 }
 
 #[cfg_attr(feature = "flutter", frb)]
+pub async fn internal_change_addresses(account: u32, c: &Coin) -> Result<Vec<String>> {
+    let mut connection = c.get_connection().await?;
+    crate::account::internal_change_addresses(&c.network(), &mut connection, account).await
+}
+
+#[cfg_attr(feature = "flutter", frb)]
 pub async fn reset_sync(id: u32, c: &Coin) -> Result<()> {
     c.driver()?
         .rewind(c, id, crate::sync::driver::Rewind::Reset)
@@ -457,6 +463,12 @@ pub async fn get_addresses(ua_pools: u8, account: u32, c: &Coin) -> Result<Addre
 pub async fn get_account_addresses(account: u32, ua_pools: u8, c: &Coin) -> Result<Addresses> {
     let mut connection = c.get_connection().await?;
     crate::account::get_addresses(&c.network(), &mut connection, account, ua_pools).await
+}
+
+#[cfg_attr(feature = "flutter", frb)]
+pub async fn list_owned_addresses(account: u32, c: &Coin) -> Result<Vec<String>> {
+    let mut connection = c.get_connection().await?;
+    crate::account::list_owned_addresses(&c.network(), &mut connection, account).await
 }
 
 pub struct Addresses {

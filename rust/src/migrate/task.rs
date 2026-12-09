@@ -88,7 +88,6 @@ impl MigrationTask {
                 pair_runs
                     && !s.pair.is_split_only()
                     && s.checkpoint_height == *anchor
-                    && anchor.is_multiple_of(s.anchor_bucket_size)
                     && s.sd_spendable_at(*anchor).iter().any(|n| n.id == *note)
             }
             MigrationTask::Done | MigrationTask::Unavailable { .. } => true,
